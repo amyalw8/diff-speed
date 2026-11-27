@@ -28,10 +28,11 @@
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
 
-/** Int32 sentinel for "this diagonal was not reached at this distance". -2, never
- * a furthest point (those run from -1 up), and a Smi, so the loop's compares
- * stay monomorphic and the function stays optimized. */
-const UNDEF = -2;
+/** Int32 sentinel for "this diagonal was not reached at this distance".
+ * 2^30: no stored s = x + 1 (those run 0..N, N far below 2^30) can hold it,
+ * so `s < N` and `s < M + k + 1` are exactly the candidate tests, and the
+ * sentinel never wins a tie. */
+const UNDEF = 0x40000000;
 
 const KEEP = '=';
 const DELETE = '-';
@@ -76,31 +77,68 @@ function tokenize(text, ids, table) {
  * its own function, one call per distance, so it is optimized normally with
  * full type feedback instead of through on-stack replacement of one long run.
  */
-function stepD(tr, d, N, M, a, b) {
-  const base = d * d;
-  const basePrev = (d - 1) * (d - 1);
-  // idx is V[d][k]'s slot; pDel is V[d-1][k-1]'s slot, pDel + 2 V[d-1][k+1]'s.
-  for (let k = -d, idx = base, pDel = basePrev - 2; k <= d; k += 2, idx += 2, pDel += 2) {
-    const hasDel = k > -d;
-    const hasIns = k < d;
-    let xDel = UNDEF;
-    let xIns = UNDEF;
-    if (hasDel) xDel = tr[pDel];
-    if (hasIns) xIns = tr[pDel + 2];
-    const canDel = hasDel && xDel !== UNDEF && xDel + 1 < N;
-    const canIns = hasIns && xIns !== UNDEF && xIns - k < M;
-    if (!canDel && !canIns) { tr[idx] = UNDEF; continue; }
-    // The candidate further into the old text, and the deletion on a tie.
-    const byDel = canDel ? xDel + 1 : -2;
-    const byIns = canIns ? xIns : -2;
-    let xx = byDel >= byIns ? xDel + 1 : xIns;
+function stepD(prev, cur, d, N, M, a, b) {
+  // prev is V[d-1] (length 2d-1, index k + d - 1), cur is V[d] (length
+  // 2d+1, index k + d). The trace stores s = x + 1 (0..N for a reached
+  // diagonal); UNDEF is a value no reached diagonal can hold, so each
+  // candidate test is one compare: deletion from sD is possible exactly
+  // when sD < N, insertion from sI exactly when sI < M + k + 1. The
+  // deletion's new x is sD, the insertion's is sI - 1, and the deletion
+  // wins the tie, as before.
+  // k = -d: insertion only, from prev[0] (V[d-1][-d+1]).
+  {
+    const sI = prev[0];
+    if (sI < M - d + 1) {
+      let xx = sI - 1;
+      let yy = xx + d;
+      while (a[xx + 1] === b[yy + 1]) { xx++; yy++; }
+      cur[0] = xx + 1;
+      if (xx + 1 >= N && yy + 1 >= M) return 1;
+    } else {
+      cur[0] = UNDEF;
+    }
+  }
+  // Interior diagonals: both candidates exist as slots.
+  for (let k = -d + 2, p = 0; k <= d - 2; k += 2, p += 2) {
+    const sD = prev[p];
+    const sI = prev[p + 2];
+    const canDel = sD < N;
+    const canIns = sI < M + k + 1;
+    if (!canDel && !canIns) { cur[k + d] = UNDEF; continue; }
+    const byDel = canDel ? sD : -2;
+    const byIns = canIns ? sI - 1 : -2;
+    let xx = byDel >= byIns ? sD : sI - 1;
     let yy = xx - k;
-    while (yy + 1 < M && xx + 1 < N && a[xx + 1] === b[yy + 1]) { xx++; yy++; }
-    tr[idx] = xx;
+    while (a[xx + 1] === b[yy + 1]) { xx++; yy++; }
+    cur[k + d] = xx + 1;
     if (xx + 1 >= N && yy + 1 >= M) return k + d + 1;
+  }
+  // k = d: deletion only, from prev[2d-2] (V[d-1][d-1]).
+  {
+    const sD = prev[2 * d - 2];
+    if (sD < N) {
+      let xx = sD;
+      let yy = xx - d;
+      while (a[xx + 1] === b[yy + 1]) { xx++; yy++; }
+      cur[2 * d] = xx + 1;
+      if (xx + 1 >= N && yy + 1 >= M) return 2 * d + 1;
+    } else {
+      cur[2 * d] = UNDEF;
+    }
   }
   return 0;
 }
+
+// Reusable scratch for the V-trace rows. Rows are Int32Array views carved out
+// of this one buffer, so carving a row costs no allocation and no zero-fill:
+// the buffer is zero-filled once when it is created or grown, and every slot
+// of every row is written by stepD, so stale bytes from an earlier case are
+// never read. The buffer persists across cases in the same process and grows
+// to the largest case seen; a case that outgrows it falls back to fresh row
+// arrays for the rows past the end, which is correct, only slower.
+let scratch = null;
+let scratchFor = 0; // entries the scratch was sized for (the largest total
+// trace size seen so far: (D + 1) * (D + 1) entries)
 
 /**
  * The edit runs of a[0 .. N), b[0 .. M): [{ kind, count }] in order,
@@ -108,58 +146,78 @@ function stepD(tr, d, N, M, a, b) {
  * editRuns returns for the same region.
  */
 function searchRuns(a, N, b, M) {
-  // The V-trace: V[d] lives at indices [d*d, d*d + 2*d]; entry (d, k) sits at
-  // d*d + k + d. It grows geometrically as the search reaches further.
-  let cap = 1 << 20;
-  let tr = new Int32Array(cap);
+  // Padded id arrays: aa[N] = -1 and bb[M] = -2 are ids no real line holds,
+  // so every snake loop is one compare with no bounds checks; the loop
+  // stops at a text's end because the sentinel never equals a real line.
+  const aa = new Int32Array(N + 1);
+  aa.set(a);
+  aa[N] = -1;
+  const bb = new Int32Array(M + 1);
+  bb.set(b);
+  bb[M] = -2;
+  // The V-trace, one Int32Array per distance: rows[d] is V[d], index k + d,
+  // holding s = x + 1 of the furthest point, UNDEF when the diagonal was
+  // not reached. Rows are views into the reusable scratch buffer while they
+  // fit, so the trace costs no per-row allocation and no per-row zero-fill.
+  const rows = [];
+  if (scratch === null || scratch.length < scratchFor) {
+    scratch = new Int32Array(Math.max(scratchFor, 1 << 22));
+  }
+  let off = 0;
+  const row0 = new Int32Array(scratch.buffer, 0, 1);
+  off = 1;
 
   // d = 0: the snake from (-1, -1) on diagonal 0.
   let x = -1;
   let y = -1;
-  while (y + 1 < M && x + 1 < N && a[x + 1] === b[y + 1]) { x++; y++; }
-  tr[0] = x;
+  while (aa[x + 1] === bb[y + 1]) { x++; y++; }
+  row0[0] = x + 1;
+  rows[0] = row0;
   if (x + 1 >= N && y + 1 >= M) return x + 1 > 0 ? [{ kind: KEEP, count: x + 1 }] : [];
 
   let D = -1;
   let kStar = 0;
   for (let d = 1; d <= N + M; d++) {
-    const need = (d + 1) * (d + 1);
-    if (need > cap) {
-      let nc = cap;
-      while (nc < need) nc *= 2;
-      const nt = new Int32Array(nc);
-      nt.set(tr);
-      tr = nt;
-      cap = nc;
+    const len = 2 * d + 1;
+    let cur;
+    if (off + len <= scratch.length) {
+      cur = new Int32Array(scratch.buffer, off * 4, len);
+      off += len;
+    } else {
+      cur = new Int32Array(len);
     }
-    const hit = stepD(tr, d, N, M, a, b);
+    rows[d] = cur;
+    const hit = stepD(rows[d - 1], cur, d, N, M, aa, bb);
     if (hit !== 0) { D = d; kStar = hit - d - 1; break; }
   }
   if (D === -1) throw new Error('makefun-diff: the search ended without reaching both ends');
+  // Remember how much trace this case needed, so the next case sizes the
+  // scratch for it up front.
+  if ((D + 1) * (D + 1) > scratchFor) scratchFor = (D + 1) * (D + 1);
 
   // Walk the trace backwards from (D, kStar), collecting the runs in reverse.
   const rev = [];
   let d = D;
   let k = kStar;
-  x = tr[D * D + kStar + D];
+  x = rows[D][kStar + D] - 1;
   y = x - kStar;
   while (d > 0) {
-    const basePrev = (d - 1) * (d - 1);
+    const prev = rows[d - 1];
     const hasDel = k > -d;
     const hasIns = k < d;
-    let xDel = UNDEF;
-    let xIns = UNDEF;
-    if (hasDel) xDel = tr[basePrev + k + d - 2];
-    if (hasIns) xIns = tr[basePrev + k + d];
-    const canDel = hasDel && xDel !== UNDEF && xDel + 1 < N;
-    const canIns = hasIns && xIns !== UNDEF && xIns - k < M;
-    const byDel = canDel ? xDel + 1 : -2;
-    const byIns = canIns ? xIns : -2;
+    let sD = UNDEF;
+    let sI = UNDEF;
+    if (hasDel) sD = prev[k + d - 2];
+    if (hasIns) sI = prev[k + d];
+    const canDel = hasDel && sD < N;
+    const canIns = hasIns && sI < M + k + 1;
+    const byDel = canDel ? sD : -2;
+    const byIns = canIns ? sI - 1 : -2;
     const isDel = byDel >= byIns;
-    const xE = isDel ? xDel + 1 : xIns;
+    const xE = isDel ? sD : sI - 1;
     if (x - xE > 0) rev.push({ kind: KEEP, count: x - xE });
-    if (isDel) { rev.push({ kind: DELETE, count: 1 }); x = xDel; k = k - 1; }
-    else { rev.push({ kind: INSERT, count: 1 }); x = xIns; k = k + 1; }
+    if (isDel) { rev.push({ kind: DELETE, count: 1 }); x = sD - 1; k = k - 1; }
+    else { rev.push({ kind: INSERT, count: 1 }); x = sI - 1; k = k + 1; }
     y = x - k;
     d--;
   }
