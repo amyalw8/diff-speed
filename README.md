@@ -26,43 +26,71 @@ these cases the edit distance is near 4,000, so that is about 7 million
 steps and 7–14 million short-lived objects, which is most of its time.
 
 This entry keeps the furthest point of every diagonal of every distance in
-one flat `Int32Array`, the V-trace (V[d] at `[d², d²+2d]`, entry (d, k) at
-`d²+k+d`), and rebuilds the one winning path by walking the trace backwards.
-Nothing is allocated inside the search loop. The search itself is unchanged:
-the same greedy, the same tie-breaks (the deletion wins when a deletion and
-an insertion reach the same point), no diagonal pruned at the edges, every
-run of equal lines followed as far as it goes — so the edit script, and the
-patch, are the same.
+the V-trace and rebuilds the one winning path by walking the trace
+backwards. The search itself is unchanged: the same greedy, the same
+tie-breaks (the deletion wins when a deletion and an insertion reach the
+same point), no diagonal pruned at the edges, every run of equal lines
+followed as far as it goes — so the edit script, and the patch, are the
+same. What changed between v1 and v2 is where the trace lives and how the
+inner loop reads it:
 
-Two smaller wins: the tokenizer slices each line out of its text (with its
-`\n`, the last one without when the text does not end in one) instead of
-rebuilding it with a template literal; and the patch writer only checks for
-the bare last line by index, since only the last line of each text can lack
-its newline.
+- **One array per distance, not one flat array.** v1 kept the whole trace
+  in a single flat `Int32Array` that doubled as the search reached further —
+  every doubling copied the trace so far and zero-filled the new array,
+  about 250 MB of copies and 500 MB of zero-fills per case. v2 keeps one
+  `Int32Array` per distance (`rows[d]`, index `k + d`), so the trace never
+  copies itself growing.
+- **Rows are views into a reusable scratch buffer.** Carving a row out of
+  one module-level buffer costs no allocation and no zero-fill — the buffer
+  is zero-filled once when it is created or grown, and every slot of every
+  row is written by the search, so stale bytes from an earlier case are
+  never read. The buffer persists across the set's cases and grows to the
+  largest one; a case that outgrows it falls back to fresh row arrays for
+  the rows past the end, which is correct, only slower.
+- **The trace stores `s = x + 1`, not `x`.** A reached diagonal holds
+  `0..N`; the sentinel is `2^30`, a value no reached diagonal can hold —
+  so each candidate test is a single compare (`deletion possible exactly
+  when sD < N`, `insertion exactly when sI < M + k + 1`), with no separate
+  "was this diagonal reached" check.
+- **The edge diagonals are handled apart.** The loop over a distance is
+  split into three parts — `k = -d` (insertion only), the interior
+  (both candidates), `k = d` (deletion only) — so the interior loop carries
+  no "does this candidate exist" branches.
+- **The snakes run on sentinel-padded id arrays.** The id arrays carry one
+  extra slot each (`-1` and `-2`, ids no real line holds), so every snake
+  loop is a single compare with no bounds checks; it stops at a text's end
+  because the sentinel never equals a real line.
 
-Line interning was deliberately not used: measured on the practice set, the
-snakes of the whole search compare only ~22,000 lines (99.95% of snakes are
-length 0), so string comparison is not the bottleneck — the 7 million steps
-of loop overhead and allocation are.
+Lines are interned to integer ids through one shared `Map` for both texts,
+so the snake's first comparison — the one that runs on every one of the
+~72 million diagonal visits — is a single integer compare. A
+hash-interning variant (hash the line, no slice, verify against the stored
+occurrence) was measured and found no faster, so the `Map` version stays.
+Unrolling the interior loop two diagonals at a time was also measured and
+found no faster. The profile of v2: the search step is about half the run,
+the trace rows about a fifth, tokenizing about a fifth.
 
 ## Verification
 
 - Practice set (`practice/` in the kit): all 4 cases byte-identical to the
-  reference answers.
-- Boundary cases: empty texts, a lone `\n`, missing final newline on either
-  or both sides, CRLF texts with flipped `\r`s, a very long common prefix,
-  repeated-line runs grown and shrunk, and large inputs — all byte-identical
-  to the baseline.
-- Fuzz: cases drawn with the kit's own case generator
-  (`program/generator/subject/diff-pairs.mjs`) under fresh seeds — all
-  byte-identical to the baseline.
-- Timing (this machine, CPU time over the practice set of 4 cases, 11
-  interleaved rounds, median): the house baseline 1,328 ms, this entry
-  728 ms — **1.82× faster**, and faster in every single round (per-round
-  speedups 1.7–1.9×). Per case: g-0001 358→238 ms, g-0002 352→202 ms,
-  g-0003 294→165 ms, g-0004 304→174 ms. Cold start end to end (fresh
-  process, Node start-up + JSON + all 4 cases): baseline 1.73–1.81 s CPU,
-  this entry 1.11–1.25 s CPU.
+  reference answers; the kit scorer reports `passed 1, cases_passed 4/4`.
+- Against the vendor baseline's own `run()` (the oracle): 52 edge cases
+  (empty texts, a lone `\n`, missing final newline on either or both sides,
+  CRLF texts with flipped `\r`s, repeated-line runs grown and shrunk, moved
+  blocks, hunk merging at the 6/7 kept-line boundary, a 100,000-character
+  line, unicode and emoji), 12 small fuzz cases, 400 larger fuzz cases, and
+  8 generator-sized fuzz cases (~22,000 lines, 1,200–2,000 changed lines,
+  CRLF and bare-newline variants) — all 472 byte-identical, 0 mismatches.
+- Determinism: two fresh runs write byte-identical `answers.json`.
+- Timing (this machine, fresh-process CPU time over the practice set of 4
+  cases, 6 interleaved rounds, median): the house baseline 1.764 s, v1
+  1.184 s, **this entry (v2) 0.737 s — 2.39× faster than the baseline**,
+  and faster than v1 in every single round. Net of the do-nothing control
+  (0.220 s): baseline 1.544 s, v1 0.964 s, v2 0.517 s — **2.99× the
+  baseline net, 1.86× faster than v1 net**. Per-round CPU (baseline / v1 /
+  v2, seconds): 1.834 / 1.151 / 0.761, 1.732 / 1.247 / 0.671, 1.701 /
+  1.147 / 0.703, 1.738 / 1.184 / 0.679, 1.764 / 1.124 / 0.737, 1.830 /
+  1.210 / 0.756.
 
 ## Layout
 
